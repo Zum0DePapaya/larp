@@ -74,6 +74,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::raw_views`].
+    pub raw_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -535,6 +537,10 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Table entries accessed via raw buffer handles (`raw_views`).
+    raw_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Table entries accessed via any non-raw, non-sampler handle.
+    non_raw_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -3052,6 +3058,8 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            raw_entries: Default::default(),
+            non_raw_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
@@ -3886,6 +3894,7 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            raw_views: self.raw_entries.difference(&self.non_raw_entries).copied().collect(),
             dxil,
             user_data,
             samplers: self.samplers,
@@ -7586,7 +7595,12 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let intel_tgsm_fence = super::host_vendor() == super::INTEL
+            && !self.split_lds
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"));
+        if live.is_none() || lds_barrier || intel_tgsm_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -7594,6 +7608,14 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if intel_tgsm_fence && name.starts_with("ds_read") {
+            // On Intel Xe2, a single 32-lane wave executes SLM asynchronously across
+            // SIMD16 phases; emit a TGSM memory fence (mode 8, no threadgroup sync so
+            // divergent control flow cannot deadlock) before LDS reads so prior writes
+            // by another lane in the same wave are visible.
+            let mode = self.s.m.i32(8);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -7658,7 +7680,15 @@ impl<'a> Lower<'a> {
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
-            Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Ds { .. } => {
+                let res = self.ds(inst, b, i);
+                if res.is_ok() && intel_tgsm_fence && !name.starts_with("ds_read") {
+                    let mode = self.s.m.i32(8);
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                }
+                res
+            }
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
@@ -9582,11 +9612,43 @@ impl<'a> Lower<'a> {
         if sampler {
             return index;
         }
+        self.note_raw_kind(src, props);
         if props != (11, 0) {
             self.note_slot(src);
             return index;
         }
         if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
+    }
+
+    /// Records fixed table entries accessed via raw buffer handles versus any
+    /// other non-sampler handle, for [`super::HostShader::raw_views`].
+    fn note_raw_kind(&mut self, src: &Source, props: (u32, u32)) {
+        let is_raw = props == (11, 0) || props == (0x100b, 0);
+        for leaf in src.leaves() {
+            let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
+                continue;
+            };
+            let Some(a) = self.scalar.get(load) else {
+                continue;
+            };
+            let Some(rp) = self.x.native.layout.get(a.param) else {
+                continue;
+            };
+            if rp.root != RootType::Table {
+                continue;
+            }
+            let fixed = matches!(leaf, Source::Loaded { .. })
+                && a.dynamic.is_none()
+                && !self.x.res.waterfall.loads.contains(load);
+            if fixed {
+                let entry = (a.offset / 4 + u32::from(*first)) / 8;
+                if is_raw {
+                    self.raw_entries.insert((rp.slot, entry));
+                } else {
+                    self.non_raw_entries.insert((rp.slot, entry));
+                }
+            }
+        }
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -16234,6 +16296,60 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn intel_single_wave_lds_emits_tgsm_barrier() {
+        // Single-wave CS (4x8x1 = 32 lanes, wave32) with ds_write_b32 + ds_read_b32 and no s_barrier:
+        // v_mov_b32 v0, 0; v_mov_b32 v1, 1; ds_write_b32 v0, v1; ds_read_b32 v2, v0; s_endpgm
+        let words: &[u32] = &[
+            vop1(0x001, 0, 128),
+            vop1(0x001, 1, 129),
+            0xD834_0000,
+            0x0000_0100,
+            0xD8D8_0000,
+            0x0200_0000,
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 1 << 15, // 1 LDS block (512 bytes)
+                threads: [4, 8, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lower_for = |vendor: u32| -> Vec<String> {
+            let prev = crate::emit::host_vendor();
+            crate::emit::set_host_vendor(vendor);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            crate::emit::set_host_vendor(prev);
+            dxil_names(&lowered.dxil)
+        };
+        let intel = lower_for(crate::emit::INTEL);
+        assert!(intel.iter().any(|n| n == "dx.op.barrier"), "expected TGSM barrier on Intel: {intel:?}");
+        let nvidia = lower_for(0x10DE);
+        assert!(!nvidia.iter().any(|n| n == "dx.op.barrier"), "unexpected extra barrier on NVIDIA: {nvidia:?}");
     }
 }
 

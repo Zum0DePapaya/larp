@@ -336,6 +336,7 @@ mod tests {
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                raw_views: l.raw_views,
             }
         }
 

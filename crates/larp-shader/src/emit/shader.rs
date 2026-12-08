@@ -1001,6 +1001,70 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        if self.pixel && super::intel_keep_ps_inputs() {
+            // Only touch pixel shaders that leave a non-SV input partially/fully unread
+            // or write no colour/depth outputs (e.g. alpha-test depth/shadow shaders),
+            // leaving opaque G-buffer shaders untouched (preserving Early-Z and cache hits).
+            let needs_keep = self.outputs.is_empty()
+                || self
+                    .inputs
+                    .iter()
+                    .any(|e| e.kind == 0 && e.usage != (1u8 << e.cols) - 1);
+            if needs_keep {
+                let b = self.entry;
+                let zero_i32 = self.m.i32(0);
+                let undef_i32 = self.m.undef(self.t.i32);
+                let mut acc: Option<V> = None;
+                let missing: Vec<(usize, u8, u8, u8)> = self
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        (e.kind == 0 || e.kind == 3) && e.usage != (1u8 << e.cols) - 1
+                    })
+                    .map(|(id, e)| (id, e.cols, e.comp, e.usage))
+                    .collect();
+                for (id, cols, comp, usage) in missing {
+                    let id_v = self.m.i32(id as u32);
+                    for col in 0..cols {
+                        if (usage & (1 << col)) != 0 {
+                            continue;
+                        }
+                        let c = self.m.i8(col);
+                        let raw = if comp == 9 {
+                            let f = self.op(
+                                b,
+                                "loadInput.f32",
+                                Attr::ReadNone,
+                                self.t.f32,
+                                4,
+                                &[id_v, zero_i32, c, undef_i32],
+                            );
+                            self.m.cast(b, super::bitcode::Cast::Bitcast, f, self.t.i32)
+                        } else {
+                            self.op(
+                                b,
+                                "loadInput.i32",
+                                Attr::ReadNone,
+                                self.t.i32,
+                                4,
+                                &[id_v, zero_i32, c, undef_i32],
+                            )
+                        };
+                        acc = Some(match acc {
+                            None => raw,
+                            Some(prev) => self.m.bin(b, super::bitcode::Bin::Xor, prev, raw),
+                        });
+                    }
+                    self.inputs[id].usage = (1u8 << cols) - 1;
+                }
+                if let Some(xored) = acc {
+                    let sentinel = self.m.i32(0x7f7f_fffe);
+                    let cond = self.m.cmp(b, super::bitcode::pred::EQ, xored, sentinel);
+                    self.op(b, "discard", Attr::NoUnwind, self.t.void, 82, &[cond]);
+                }
+            }
+        }
         if graphics {
             // shortcut: every output is declared to depend on every input; the
             // exact sets need a dependence pass. Drivers read this state.

@@ -138,6 +138,10 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    host_blend_for(blend, targets, crate::host::is_intel_d3d12())
+}
+
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, intel_d3d12: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
     let blends = |i: usize| {
@@ -145,7 +149,20 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
             .BlendEnable
             .as_bool()
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    let int_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i));
+    // Intel Arc D3D12 (`igc-default64.dll` 32.0.101.9175) crashes with an access
+    // violation at `+0x79341f` / `+0xb354f5` (or `0xc0000409` ICE) when compiling a
+    // pixel shader containing `dx.op.discard` (including `LARP_INTEL_KEEP_PS_INPUTS`)
+    // into a pipeline where any non-integer render target has `RenderTargetWriteMask == 0`:
+    // IGC strips the masked-off `SV_Target*` output mid-compile and dereferences NULL.
+    // Replacing every masked-off non-integer RT with a mathematically identical no-op
+    // blend (`0 * src + 1 * dst`) keeps all outputs live for IGC without modifying pixels.
+    let intel_zero_mask = intel_d3d12
+        && (0..count).any(|i| {
+            !integer_format(targets.RTFormats[i])
+                && blend.RenderTarget[if per_target { i } else { 0 }].RenderTargetWriteMask == 0
+        });
+    if !int_blend && !intel_zero_mask {
         return *blend;
     }
     let mut host = *blend;
@@ -153,9 +170,29 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         host.IndependentBlendEnable = true.into();
         host.RenderTarget = [blend.RenderTarget[0]; 8];
     }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if int_blend {
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    }
+    if intel_zero_mask {
+        for i in 0..count {
+            if !integer_format(targets.RTFormats[i]) && host.RenderTarget[i].RenderTargetWriteMask == 0 {
+                host.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
+                    BlendEnable: true.into(),
+                    LogicOpEnable: false.into(),
+                    SrcBlend: D3D12_BLEND_ZERO,
+                    DestBlend: D3D12_BLEND_ONE,
+                    BlendOp: D3D12_BLEND_OP_ADD,
+                    SrcBlendAlpha: D3D12_BLEND_ZERO,
+                    DestBlendAlpha: D3D12_BLEND_ONE,
+                    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                    LogicOp: D3D12_LOGIC_OP_NOOP,
+                    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                };
+            }
         }
     }
     host
@@ -245,7 +282,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format = DXGI_FORMAT(crate::resource::depth_format(crate::resource::pc_format(f)) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -434,10 +471,13 @@ pub(crate) struct TablePlan {
     pub(crate) named_bits: Vec<u64>,
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
-    /// The entries the shader moves halves through (`half_views`), in order,
-    /// each once; and their dwords as the shader gives them.
-    pub(crate) halves: Vec<u32>,
+    /// The dwords the shader moves halves through (`half_views`).
     pub(crate) half_dwords: Vec<u32>,
+    /// Table entries accessed solely via raw buffer (`ByteAddressBuffer` /
+    /// `RWByteAddressBuffer`) handles (`HostShader::raw_views`), in order.
+    pub(crate) raw_views: Vec<u32>,
+    /// Union of `halves` and `raw_views`, sorted and deduplicated, for `picks`.
+    pub(crate) extra_picks: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
     /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
@@ -495,17 +535,26 @@ impl Plan {
                     named_bits[k / 64] |= 1 << (k % 64);
                 }
                 let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
-                let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
-                halves.sort_unstable();
-                halves.dedup();
+                let mut extra_picks: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
+                extra_picks.sort_unstable();
+                extra_picks.dedup();
+                let mut raw_views: Vec<u32> = host.raw_views.iter().filter(|r| r.0 == slot).map(|r| r.1).collect();
+                raw_views.sort_unstable();
+                raw_views.dedup();
+                if crate::descriptor::host::intel_raw_buffer_views() {
+                    extra_picks.extend_from_slice(&raw_views);
+                    extra_picks.sort_unstable();
+                    extra_picks.dedup();
+                }
                 TablePlan {
                     slot,
                     used,
                     named,
                     named_bits,
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
-                    halves,
                     half_dwords,
+                    raw_views,
+                    extra_picks,
                     slot_bits: {
                         let mut bits = Vec::new();
                         for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
@@ -1608,5 +1657,27 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    #[test]
+    fn intel_zero_write_mask_uses_noop_blend() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.IndependentBlendEnable = true.into();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        blend.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 2, ..Default::default() };
+        targets.RTFormats[0] = DXGI_FORMAT(28); // R8G8B8A8_UNORM
+        targets.RTFormats[1] = DXGI_FORMAT(28);
+
+        let intel = host_blend_for(&blend, &targets, true);
+        assert!(intel.RenderTarget[0].BlendEnable.as_bool());
+        assert_eq!(intel.RenderTarget[0].SrcBlend, D3D12_BLEND_ZERO);
+        assert_eq!(intel.RenderTarget[0].DestBlend, D3D12_BLEND_ONE);
+        assert_eq!(intel.RenderTarget[0].RenderTargetWriteMask, D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8);
+        assert!(!intel.RenderTarget[1].BlendEnable.as_bool());
+
+        let non_intel = host_blend_for(&blend, &targets, false);
+        assert_eq!(non_intel.RenderTarget[0].RenderTargetWriteMask, 0);
+        assert!(!non_intel.RenderTarget[0].BlendEnable.as_bool());
     }
 }

@@ -3272,6 +3272,121 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
+/// Whether typed buffer views accessed solely via raw (`ByteAddressBuffer` /
+/// `RWByteAddressBuffer`) handles get raw (`R32_TYPELESS` + `RAW`) twin views on the host.
+/// Intel Xe2 (Arc B580) bounds-checks raw byte offsets against `NumElements` on typed buffer
+/// descriptors, silently dropping the upper 75% of writes/reads. Auto-enabled on native Windows
+/// D3D12 Intel GPUs; override with `LARP_INTEL_RAW_BUFFER_VIEWS=0|1`.
+pub(crate) fn intel_raw_buffer_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_INTEL_RAW_BUFFER_VIEWS").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => crate::host::is_intel_d3d12(),
+        };
+        if on {
+            tracing::info!(
+                "views: staging raw (R32_TYPELESS + RAW) twin views for typed buffers accessed via raw handles on Intel Arc (LARP_INTEL_RAW_BUFFER_VIEWS)"
+            );
+        }
+        on
+    })
+}
+
+fn raw_srv_words(words: &[u32; 10]) -> Option<[u32; 10]> {
+    if words[1] != D3D12_SRV_DIMENSION_BUFFER.0 as u32 {
+        return None;
+    }
+    let d = srv_desc(words);
+    // SAFETY: checked ViewDimension == BUFFER.
+    let b = unsafe { d.Anonymous.Buffer };
+    if d.Format == DXGI_FORMAT_UNKNOWN
+        || b.StructureByteStride != 0
+        || (b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) != 0
+    {
+        return None;
+    }
+    let (elem, _) = crate::resource::element(d.Format.0 as u32)?;
+    if elem == 0 {
+        return None;
+    }
+    let start = b.FirstElement.checked_mul(elem)?;
+    let bytes = u64::from(b.NumElements).checked_mul(elem)?;
+    if bytes == 0 || !start.is_multiple_of(4) || !bytes.is_multiple_of(4) {
+        return None;
+    }
+    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: start / 4,
+                NumElements: u32::try_from(bytes / 4).ok()?,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    Some(view_words(&raw))
+}
+
+fn raw_uav_words(words: &[u32; 10]) -> Option<[u32; 10]> {
+    if words[1] != D3D12_UAV_DIMENSION_BUFFER.0 as u32 {
+        return None;
+    }
+    let d = uav_desc(words);
+    // SAFETY: checked ViewDimension == BUFFER.
+    let b = unsafe { d.Anonymous.Buffer };
+    if d.Format == DXGI_FORMAT_UNKNOWN
+        || b.StructureByteStride != 0
+        || (b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0) != 0
+    {
+        return None;
+    }
+    let (elem, _) = crate::resource::element(d.Format.0 as u32)?;
+    if elem == 0 {
+        return None;
+    }
+    let start = b.FirstElement.checked_mul(elem)?;
+    let bytes = u64::from(b.NumElements).checked_mul(elem)?;
+    if bytes == 0 || !start.is_multiple_of(4) || !bytes.is_multiple_of(4) {
+        return None;
+    }
+    let raw = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: start / 4,
+                NumElements: u32::try_from(bytes / 4).ok()?,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    };
+    Some(view_words(&raw))
+}
+
+/// If `view` is a typed buffer SRV or UAV, returns an equivalent raw
+/// (`R32_TYPELESS` + `RAW`) twin view over the same byte range.
+pub(crate) fn raw_twin(view: &View) -> Option<View> {
+    match view {
+        View::Shader(res, Some(words)) => Some(View::Shader(*res, Some(raw_srv_words(words)?))),
+        View::Unordered(res, ctr, Some(words)) => Some(View::Unordered(*res, *ctr, Some(raw_uav_words(words)?))),
+        View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            let new_words = if *unordered { raw_uav_words(words)? } else { raw_srv_words(words)? };
+            let mut new_desc = *desc;
+            new_desc[..10].copy_from_slice(&new_words);
+            Some(View::Placed(*unordered, *resource, new_desc))
+        }
+        _ => None,
+    }
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -3305,6 +3420,21 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    let view = if own == 39 && crate::resource::depth16_as_32() {
+        let mapped = match view {
+            54 | 56 => Some(41),
+            57 => Some(42),
+            _ => None,
+        };
+        if let (Some(m), Some(fmt)) = (mapped, format.as_deref_mut()) {
+            fmt.0 = m as i32;
+            m
+        } else {
+            view
+        }
+    } else {
+        view
+    };
     if view == 0 {
         return !typeless && stores(own, unordered);
     }
@@ -3438,6 +3568,8 @@ fn twin_uav(
     desc.Format.0 = match (desc.Format.0, d.Format.0) {
         (0 | 53 | 55 | 19..=21 | 44..=46, 53) => 56,
         (0 | 39 | 40 | 19..=21 | 44..=46, 39) => 41,
+        (53..=56, 39) if crate::resource::depth16_as_32() => 41,
+        (57, 39) if crate::resource::depth16_as_32() => 42,
         (other, _) => other,
     };
     Some(desc)
@@ -5257,5 +5389,55 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    #[test]
+    fn raw_srv_and_uav_words_convert_typed_buffers_to_r32_typeless_raw() {
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 2,
+                    NumElements: 100,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            },
+        };
+        let converted = raw_srv_words(&view_words(&srv)).expect("typed SRV converts to raw");
+        let got = srv_desc(&converted);
+        assert_eq!(got.Format, DXGI_FORMAT_R32_TYPELESS);
+        // SAFETY: ViewDimension is BUFFER.
+        let b = unsafe { got.Anonymous.Buffer };
+        assert_eq!(b.FirstElement, 8);
+        assert_eq!(b.NumElements, 400);
+        assert_eq!(b.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
+        // Already-raw SRV is not converted again.
+        assert!(raw_srv_words(&converted).is_none());
+
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32G32B32A32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 1,
+                    NumElements: 64,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            },
+        };
+        let converted_uav = raw_uav_words(&view_words(&uav)).expect("typed UAV converts to raw");
+        let got_uav = uav_desc(&converted_uav);
+        assert_eq!(got_uav.Format, DXGI_FORMAT_R32_TYPELESS);
+        // SAFETY: ViewDimension is BUFFER.
+        let ub = unsafe { got_uav.Anonymous.Buffer };
+        assert_eq!(ub.FirstElement, 4);
+        assert_eq!(ub.NumElements, 256);
+        assert_eq!(ub.Flags, D3D12_BUFFER_UAV_FLAG_RAW);
+        assert!(raw_uav_words(&converted_uav).is_none());
     }
 }

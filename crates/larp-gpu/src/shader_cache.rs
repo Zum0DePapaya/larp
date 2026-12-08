@@ -74,6 +74,8 @@ fn build() -> &'static [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        hash.update(&larp_shader::emit::host_vendor().to_le_bytes());
+        hash.update(&[u8::from(larp_shader::emit::intel_keep_ps_inputs())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -89,6 +91,17 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// Hex-encoded key identifying the current translator settings & host capabilities.
+pub(crate) fn key_hex() -> String {
+    build().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Translates one console shader container into the on-disk shader cache.
+/// Returns `true` if translation succeeded.
+pub fn translate_into_cache(container: &[u8]) -> bool {
+    host_shader(container).is_ok()
 }
 
 /// The translation of a console shader container, from the cache when
@@ -315,6 +328,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.raw_views.len() as u32);
+    for &(slot, entry) in &s.raw_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
     out
 }
 
@@ -400,6 +418,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut raw_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        raw_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -415,6 +438,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        raw_views,
     })
 }
 

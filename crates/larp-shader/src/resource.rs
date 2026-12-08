@@ -224,6 +224,10 @@ pub fn track(
     // and loads that entry: accesses, offset reads and loads by block.
     let mut offset_at =
         std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
+    // Waterfall loops over M0 (`s_mov_b32 m0, sN` + `v_movrel[sd]_b32`): in DXIL
+    // M0 is a per-lane SSA value, so collapsing the waterfall removes divergent
+    // `WaveActiveBallot`/`WaveReadLaneAt` loops (which miscompile on Intel Xe2).
+    let mut m0_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
     for (b, block) in p.blocks.iter().enumerate() {
         t.at.set(Some(b));
         for (i, inst) in block.insts.iter().enumerate() {
@@ -317,6 +321,21 @@ pub fn track(
                         .map_err(fail)?;
                     out.scalar.push((site, address));
                 }
+                Fields::Valu(_)
+                    if matches!(
+                        inst.name(),
+                        "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32"
+                    ) =>
+                {
+                    if let Some(m0) = inst.read(Reg::S(crate::ir::M0))
+                        && let Term::Value(x) = t.origin(m0)
+                        && t.first_lane_source(x).is_some()
+                    {
+                        let (accesses, reads) = m0_at.entry(b).or_default();
+                        accesses.push(i);
+                        reads.push(x);
+                    }
+                }
                 _ => {}
             }
             if !first_lane.is_empty() {
@@ -362,6 +381,14 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    for (block, (accesses, mut reads)) in m0_at {
+        reads.sort_unstable();
+        reads.dedup();
+        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+            out.waterfall.compares.extend(proof.compares);
+            out.waterfall.reads.extend(proof.reads);
         }
     }
     out.lane_copied = t.lane_copied.take();

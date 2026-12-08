@@ -291,6 +291,59 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Table entries `(root parameter, entry)` accessed solely via raw buffer
+    /// handles (`ByteAddressBuffer` / `RWByteAddressBuffer`). On Intel Arc Xe2,
+    /// the host shows any typed buffer at these entries through a raw twin.
+    pub raw_views: Vec<(u8, u32)>,
+}
+
+/// PCI vendor ID for Intel GPUs.
+pub const INTEL: u32 = 0x8086;
+
+/// The host GPU's PCI vendor id (`0x8086` Intel, `0x10de` NVIDIA, `0x1002` AMD;
+/// `0` unknown), set by `larp-gpu` when the host device is made.
+static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator the host GPU's PCI vendor id.
+pub fn set_host_vendor(id: u32) {
+    HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's PCI vendor id (`0` if not set).
+pub fn host_vendor() -> u32 {
+    HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether this process is running under Wine / Proton (`ntdll!wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        unsafe {
+            let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null()
+                && windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    ntdll,
+                    c"wine_get_version".as_ptr().cast(),
+                )
+                .is_some()
+        }
+        #[cfg(not(windows))]
+        false
+    })
+}
+
+/// `LARP_INTEL_KEEP_PS_INPUTS`: on Intel Windows D3D12 (`igc-default64.dll`),
+/// pixel shaders with unused inputs (e.g. alpha-tested depth/shadow shaders
+/// paired with mesh shaders) trigger a null-pointer dereference in IGC's
+/// `EmitVISAPass::GetMeshShaderInput`. Auto-on for native Intel Windows D3D12;
+/// overridable with `LARP_INTEL_KEEP_PS_INPUTS=0` or `1`.
+pub fn intel_keep_ps_inputs() -> bool {
+    match std::env::var("LARP_INTEL_KEEP_PS_INPUTS").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => host_vendor() == INTEL && !on_wine(),
+    }
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -390,6 +443,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        raw_views: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1078,6 +1132,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        raw_views: l.raw_views,
     };
     Ok((shader, wave_size))
 }

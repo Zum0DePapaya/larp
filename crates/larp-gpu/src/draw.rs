@@ -5305,8 +5305,8 @@ impl State {
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
             // range of several views names only its first).
-            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
-                &table_plan.halves
+            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.extra_picks.last().is_none_or(|&k| k < LIST_MOST) {
+                &table_plan.extra_picks
             } else {
                 selected.clear();
                 selected.extend(table_plan.indexed.iter().map(|index| {
@@ -5314,7 +5314,7 @@ impl State {
                     // The shader adds i32 byte offsets and shifts by 5.
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 }));
-                selected.extend_from_slice(&table_plan.halves);
+                selected.extend_from_slice(&table_plan.extra_picks);
                 selected.sort_unstable();
                 selected.dedup();
                 if selected.last().is_some_and(|&k| k >= LIST_MOST) {
@@ -5332,11 +5332,14 @@ impl State {
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
+            let mut twins = if table_plan.half_dwords.is_empty() {
                 Vec::new()
             } else {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
             };
+            if !table_plan.raw_views.is_empty() && crate::descriptor::host::intel_raw_buffer_views() {
+                raw_twins(heap, &self.live, table, &table_plan.raw_views, &mut twins);
+            }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
@@ -7176,6 +7179,40 @@ fn half_twins(
         }
     }
     twins
+}
+
+/// For the table at `table`, appends `(entry, view, raw_twin)` for each entry
+/// in `raw_entries` whose view is a typed buffer SRV or UAV. Used on Intel Arc
+/// (`LARP_INTEL_RAW_BUFFER_VIEWS`) so raw `ByteAddressBuffer`/`RWByteAddressBuffer`
+/// handles see a matching `R32_TYPELESS + RAW` descriptor.
+fn raw_twins(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    table: u64,
+    raw_entries: &[u32],
+    twins: &mut Vec<(u32, View, View)>,
+) {
+    for &k in raw_entries {
+        if k >= LIST_MOST || twins.iter().any(|w| w.0 == k) {
+            continue;
+        }
+        let handle = table + u64::from(k) * 32;
+        if heap.index(handle).is_none() {
+            continue;
+        }
+        let view = if let Some(r) = crate::descriptor::staged_record(handle)
+            && let Some(taken) = crate::descriptor::stage::find(&r, live)
+        {
+            Some(taken.view().clone())
+        } else {
+            crate::descriptor::view(handle)
+        };
+        if let Some(view) = view
+            && let Some(twin) = crate::descriptor::host::raw_twin(&view)
+        {
+            twins.push((k, view, twin));
+        }
+    }
 }
 
 /// The kind a list's entry is made readable as: its class in the table's
