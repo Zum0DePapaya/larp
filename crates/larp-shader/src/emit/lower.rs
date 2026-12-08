@@ -7511,7 +7511,8 @@ impl<'a> Lower<'a> {
             && !self.split_lds
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"));
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && !name.starts_with("ds_read");
         if live.is_none() || lds_barrier || intel_tgsm_fence {
             self.close_span();
         }
@@ -7520,14 +7521,6 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-        } else if intel_tgsm_fence && name.starts_with("ds_read") {
-            // On Intel Xe2, a single 32-lane wave executes SLM asynchronously across
-            // SIMD16 phases; emit a TGSM memory fence (mode 8, no threadgroup sync so
-            // divergent control flow cannot deadlock) before LDS reads so prior writes
-            // by another lane in the same wave are visible.
-            let mode = self.s.m.i32(8);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -7594,7 +7587,11 @@ impl<'a> Lower<'a> {
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => {
                 let res = self.ds(inst, b, i);
-                if res.is_ok() && intel_tgsm_fence && !name.starts_with("ds_read") {
+                if res.is_ok() && intel_tgsm_fence {
+                    // On Intel Xe2, a single 32-lane wave executes SLM asynchronously across
+                    // SIMD16 phases; emit a single TGSM memory fence (mode 8, no threadgroup
+                    // sync so divergent control flow cannot deadlock) after each LDS write or
+                    // atomic so subsequent reads/atomics by other lanes see the written data.
                     let mode = self.s.m.i32(8);
                     let void = self.s.t.void;
                     self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -16228,8 +16225,8 @@ mod int_image_load_tests {
             lowered.lds_and_barrier_ops
         };
 
-        // 1. Intel single-wave CS: emits TGSM-only fence (mode 8, no threadgroup
-        //    sync bit) after ds_write_b32 and before ds_read_b32.
+        // 1. Intel single-wave CS: emits a single TGSM-only fence (mode 8, no
+        //    threadgroup sync bit) at the write-to-read boundary.
         let single_wave = make_cs(false, [4, 8, 1]);
         let intel = lower_for(&single_wave, crate::emit::INTEL);
         assert_eq!(
@@ -16237,10 +16234,9 @@ mod int_image_load_tests {
             vec![
                 LdsBarrierOp::LdsStore,
                 LdsBarrierOp::Barrier(8),
-                LdsBarrierOp::Barrier(8),
                 LdsBarrierOp::LdsLoad,
             ],
-            "expected TGSM-only mode-8 fences around single-wave LDS ops on Intel"
+            "expected a single TGSM-only mode-8 fence at the LDS write-to-read boundary on Intel"
         );
 
         // 2. Non-Intel (NVIDIA) single-wave CS: no extra barriers emitted.
