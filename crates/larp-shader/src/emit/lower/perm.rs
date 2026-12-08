@@ -36,6 +36,9 @@ impl Lower<'_> {
     /// already clears every other bit), sign bytes of one source become one arithmetic shift and
     /// a mask (omitted for `0xFFFF_FFFF`), and `0xFF` bytes fold into one constant.
     pub(super) fn perm_constant(&mut self, a: V, b: V, sel: u32) -> V {
+        if crate::emit::host_vendor() == crate::emit::INTEL {
+            return self.perm_constant_intel(a, b, sel);
+        }
         let c = self.cur;
         // (source, left shift in bits, negative right) -> result bit mask
         let mut moves: Vec<(bool, i32, u32)> = Vec::new();
@@ -104,6 +107,48 @@ impl Lower<'_> {
             r = self.s.m.bin(c, Bin::Or, r, p);
         }
         r
+    }
+
+    /// Intel-safe lowering of constant-selector `v_perm_b32`: extracts each result byte
+    /// independently (shift right, mask `0xFF`, shift left, OR) without coalescing into the
+    /// 4-way `bswap` idiom that Intel IGC on Xe2 miscompiles (`0x0405_0607`).
+    fn perm_constant_intel(&mut self, a: V, b: V, sel: u32) -> V {
+        let c = self.cur;
+        let ff = self.s.m.i32(0xFF);
+        let k16 = self.s.m.i32(16);
+        let k31 = self.s.m.i32(31);
+        let mut r: Option<V> = None;
+        for i in 0..4u32 {
+            let mut lane = match byte(sel >> (8 * i) & 0xFF) {
+                Byte::Data(src, j) => {
+                    let mut x = if src { a } else { b };
+                    if j > 0 {
+                        let sh = self.s.m.i32(8 * j);
+                        x = self.s.m.bin(c, Bin::LShr, x, sh);
+                    }
+                    self.s.m.bin(c, Bin::And, x, ff)
+                }
+                Byte::Sign(src, high) => {
+                    let mut x = if src { a } else { b };
+                    if !high {
+                        x = self.s.m.bin(c, Bin::Shl, x, k16);
+                    }
+                    let x = self.s.m.bin(c, Bin::AShr, x, k31);
+                    self.s.m.bin(c, Bin::And, x, ff)
+                }
+                Byte::Zero => continue,
+                Byte::Ones => ff,
+            };
+            if i > 0 {
+                let at = self.s.m.i32(8 * i);
+                lane = self.s.m.bin(c, Bin::Shl, lane, at);
+            }
+            r = Some(match r {
+                None => lane,
+                Some(acc) => self.s.m.bin(c, Bin::Or, acc, lane),
+            });
+        }
+        r.unwrap_or_else(|| self.s.m.i32(0))
     }
 
     /// `v_perm_b32` with a selector known only at run time. Selector bytes 0-15 index the 16 bytes
@@ -683,8 +728,33 @@ mod tests {
             assert!(ran > 0, "no SM 6.6 device");
         }
 
+        fn hardware_vendor() -> u32 {
+            unsafe {
+                let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                else {
+                    return 0;
+                };
+                let mut device: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                    return 0;
+                }
+                let Some(made) = device else {
+                    return 0;
+                };
+                let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                else {
+                    return 0;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    return 0;
+                };
+                if desc.Flags & 2 == 0 { desc.VendorId } else { 0 }
+            }
+        }
+
         #[test]
         fn perm_b32_constant_and_dynamic_selectors_match_rdna2() {
+            let _vendor = crate::emit::ScopedHostVendor::new(hardware_vendor());
             fn perm_model(a: u32, b: u32, sel: u32) -> u32 {
                 let mut out = 0;
                 for i in 0..4 {
@@ -716,6 +786,7 @@ mod tests {
             let b = 0x11_99_22_FFu32;
             let sels = [
                 0x0405_0607u32,
+                0x0001_0203,
                 0x0504_0100,
                 0x0302_0100,
                 0x0A0A_0504,
