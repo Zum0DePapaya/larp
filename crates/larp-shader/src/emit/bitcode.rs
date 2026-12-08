@@ -229,6 +229,14 @@ enum Op {
     CmpXchg(V, V, V),
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LdsBarrierOp {
+    LdsLoad,
+    LdsStore,
+    Barrier(u32),
+}
+
 #[derive(Debug, Clone)]
 struct Inst {
     ty: Ty,
@@ -450,6 +458,31 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
+    }
+
+    /// Ordered sequence of groupshared (address-space 3) loads/stores and
+    /// `dx.op.barrier(mode)` calls for unit tests inspecting barrier mode and
+    /// placement.
+    #[cfg(test)]
+    pub(super) fn lds_and_barrier_ops(&self) -> Vec<LdsBarrierOp> {
+        self.insts
+            .iter()
+            .filter_map(|inst| match &inst.op {
+                Op::Load(ptr) => match self.types[self.type_of(*ptr).0 as usize] {
+                    TypeDef::Ptr(_, 3) => Some(LdsBarrierOp::LdsLoad),
+                    _ => None,
+                },
+                Op::Store(ptr, _) => match self.types[self.type_of(*ptr).0 as usize] {
+                    TypeDef::Ptr(_, 3) => Some(LdsBarrierOp::LdsStore),
+                    _ => None,
+                },
+                Op::Call(func, args) if self.funcs[*func as usize].name == "dx.op.barrier" => {
+                    let mode = args.get(1).and_then(|&v| self.int_value(v))? as u32;
+                    Some(LdsBarrierOp::Barrier(mode))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).

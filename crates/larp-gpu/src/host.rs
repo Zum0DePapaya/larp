@@ -3240,6 +3240,33 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// Queries a DXGI adapter's PCI vendor ID from its LUID (`0` if unavailable).
+fn adapter_vendor_by_luid(luid: windows::Win32::Foundation::LUID) -> u32 {
+    // SAFETY: plain DXGI query on a live adapter LUID.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|a| a.GetDesc1())
+            .map_or(0, |d| d.VendorId)
+    }
+}
+
+/// Resolves the adapter's PCI vendor ID from an enumerated `DXGI_ADAPTER_DESC1`
+/// when available, falling back to a LUID lookup otherwise.
+fn resolve_adapter_vendor(enumerated_vendor: Option<u32>, lookup_by_luid: impl FnOnce() -> u32) -> u32 {
+    match enumerated_vendor {
+        Some(v) if v != 0 => v,
+        _ => lookup_by_luid(),
+    }
+}
+
+/// Records the selected host adapter's PCI vendor ID and LUID across both
+/// adapter-selection paths in [`create_host_device`].
+fn record_selected_adapter(luid: windows::Win32::Foundation::LUID, vendor: u32) {
+    larp_shader::emit::set_host_vendor(vendor);
+    crate::mfg::set_device_adapter(luid);
+}
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
@@ -3273,16 +3300,21 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
-                        larp_shader::emit::set_host_vendor(vendor);
-                        if let Some(ref d) = desc {
-                            crate::mfg::set_device_adapter(d.AdapterLuid);
-                        } else {
-                            // SAFETY: live D3D12 device.
-                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
-                        }
+                        let luid = desc
+                            .as_ref()
+                            .map(|d| d.AdapterLuid)
+                            .unwrap_or_else(|| {
+                                // SAFETY: live D3D12 device.
+                                unsafe { dev.GetAdapterLuid() }
+                            });
+                        let resolved_vendor = resolve_adapter_vendor(
+                            desc.as_ref().map(|d| d.VendorId),
+                            || adapter_vendor_by_luid(luid),
+                        );
+                        record_selected_adapter(luid, resolved_vendor);
                         tracing::info!(
                             adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
+                            vendor = format_args!("{resolved_vendor:#06x}"),
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
@@ -3317,7 +3349,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
-    crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    let luid = unsafe { device.GetAdapterLuid() };
+    let vendor = resolve_adapter_vendor(None, || adapter_vendor_by_luid(luid));
+    record_selected_adapter(luid, vendor);
     Ok(device)
 }
 
@@ -19605,5 +19639,24 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn adapter_vendor_resolution_covers_enumerated_and_fallback_paths() {
+        // Enumerated adapter path: uses VendorId from DXGI_ADAPTER_DESC1 directly.
+        assert_eq!(
+            resolve_adapter_vendor(Some(larp_shader::emit::INTEL), || panic!("fallback should not run")),
+            larp_shader::emit::INTEL
+        );
+        // Fallback D3D12CreateDevice(None, ...) path (no enumerated desc): resolves via LUID lookup.
+        assert_eq!(
+            resolve_adapter_vendor(None, || larp_shader::emit::INTEL),
+            larp_shader::emit::INTEL
+        );
+        // Enumerated desc with unknown/zero vendor also falls back to LUID lookup.
+        assert_eq!(
+            resolve_adapter_vendor(Some(0), || 0x10DE),
+            0x10DE
+        );
     }
 }
