@@ -135,6 +135,41 @@ impl Pending {
         &self.key
     }
 
+    /// Whether a quad mask variant should also be precompiled alongside this pipeline.
+    pub(super) fn wants_quad(&self, with_variant: &std::collections::HashSet<String>) -> bool {
+        self.graphics
+            .as_deref()
+            .is_some_and(|g| with_variant.contains(&self.key) || (quad_prewarm() && g.takes_quad_mask()))
+    }
+
+    /// Compiles and caches the host pipeline blob during offline `precompile`
+    /// without retaining the live `ID3D12PipelineState` in memory.
+    pub(super) fn make_for_precompile(&self) {
+        if left_out(&self.shaders).is_some() {
+            return;
+        }
+        if let Some(expected) = super::manifest::expected(&self.key)
+            && super::blobs::on_disk(&expected)
+        {
+            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let host = || match &self.base {
+            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            Some(base) => HostPipeline::new(&self.shaders, base.graphics.as_deref(), true),
+        };
+        forget_described();
+        let (made, passed) = super::blobs::unless_on_disk(true, host);
+        let name = super::blobs::take_last_name();
+        if made.is_some() || passed {
+            super::manifest::note(&self.key, name, super::samplers::take_run_own());
+        }
+        if passed {
+            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(made);
+    }
+
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
@@ -299,7 +334,7 @@ impl Pending {
     }
 
     /// Whether it is a compute pipeline.
-    fn computes(&self) -> bool {
+    pub(super) fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
@@ -463,19 +498,31 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
+fn warm_used_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_WARM").ok().is_some_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("used") || v.eq_ignore_ascii_case("used_only")
         })
-        .contains(key)
+    })
+}
+
+fn drawn_set() -> &'static std::collections::HashSet<String> {
+    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
+fn drawn_before(key: &str) -> bool {
+    drawn_set().contains(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -1331,7 +1378,13 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    let skip_queue = warm_used_only()
+        && !drawn_set().is_empty()
+        && !p.computes()
+        && !drawn_set().contains(p.key());
+    if !skip_queue {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1454,12 +1507,18 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        let warm_used = warm_used_only();
+        let drawn = drawn_set();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut queued, mut variants, mut skipped] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+            if warm_used && !drawn.is_empty() && !pending.computes() && !drawn.contains(pending.key()) {
+                skipped += 1;
+                return Arc::new(pending);
+            }
             let p = shared(pending);
             queue(&p);
             queued += 1;
@@ -1497,8 +1556,9 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + skipped + without_shader,
             queued,
+            skipped,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,

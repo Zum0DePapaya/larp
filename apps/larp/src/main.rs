@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod precompile;
 mod run;
 mod shader;
 mod subrender;
@@ -128,6 +129,20 @@ enum Command {
         #[arg(long)]
         list: bool,
         /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// Make the game's pipelines before play, outside the game.
+    Precompile {
+        /// Files or folders to translate the shaders of (none: only the listed pipelines).
+        paths: Vec<PathBuf>,
+        /// Only the pipelines runs drew with, and the compute pipelines.
+        #[arg(long)]
+        used_only: bool,
+        /// Return at once when nothing changed since the last precompile.
+        #[arg(long)]
+        if_needed: bool,
+        /// Threads (default: every logical processor).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
     },
@@ -249,6 +264,12 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        Command::Precompile {
+            paths,
+            used_only,
+            if_needed,
+            jobs,
+        } => precompile::run(paths, used_only, if_needed, jobs.map(std::num::NonZeroUsize::get)),
         Command::Run {
             exe,
             unimplemented,

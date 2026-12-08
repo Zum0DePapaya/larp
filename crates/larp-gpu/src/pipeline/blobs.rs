@@ -944,6 +944,15 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// Waits for every queued pipeline blob write to hit disk, then logs the
+/// precompile blob summary.
+pub(crate) fn flush() {
+    while COUNTS.queue.load(Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    say("the end of a precompile");
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
