@@ -279,6 +279,31 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+/// Whether 16-bit depth textures (`D16_UNORM` / `R16_TYPELESS` with depth flag)
+/// are promoted to 32-bit float (`D32_FLOAT` / `R32_TYPELESS`) on the host.
+/// Auto-enabled on native Windows D3D12 Intel GPUs (Arc B580 Xe2) to avoid
+/// D16 shadow-map array page faults; override with `LARP_INTEL_DEPTH16_AS_32=0|1`.
+pub(crate) fn depth16_as_32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_INTEL_DEPTH16_AS_32").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => crate::host::is_intel_d3d12(),
+        };
+        if on {
+            tracing::info!("depth: promoting D16_UNORM depth resources to D32_FLOAT on Intel Arc (LARP_INTEL_DEPTH16_AS_32)");
+        }
+        on
+    })
+}
+
+/// Depth format for host DSVs, PSOs, and clear values: promotes `D16_UNORM` (55)
+/// to `D32_FLOAT` (40) when [`depth16_as_32`] is active.
+pub(crate) fn depth_format(format: u32) -> u32 {
+    if format == 55 && depth16_as_32() { 40 } else { format }
+}
+
 pub(crate) fn target_format(format: u32) -> u32 {
     const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
@@ -472,6 +497,7 @@ fn twin_texture(
     const WITH_STENCIL: [u32; 2] = [19, 44];
     const R8_TYPELESS: u32 = 60;
     let typeless = family(pc_format(desc.format));
+    let typeless = if typeless == 53 && depth16_as_32() { 39 } else { typeless };
     let stencil = WITH_STENCIL.contains(&typeless);
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);
@@ -634,7 +660,16 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
+    let desc = resource(this).desc;
+    let own = pc_format(desc.format);
+    let own = if depth16_as_32() && desc.flags & 2 != 0 {
+        match own {
+            53 | 55 => 40,
+            _ => own,
+        }
+    } else {
+        own
+    };
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
     // A stand-in target is typed.
@@ -2303,6 +2338,13 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     if d.flags & (TARGET | UNORDERED) != 0 {
         d.format = target_format(d.format);
     }
+    if d.flags & DEPTH != 0 && depth16_as_32() {
+        d.format = match d.format {
+            53 => 39,
+            55 => 40,
+            other => other,
+        };
+    }
     const DENY_SHADER_RESOURCE: u32 = 8;
     if d.flags & DENY_SHADER_RESOURCE == 0
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
@@ -2355,6 +2397,9 @@ fn host_texture(
         // SAFETY: the title passes a whole clear value.
         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
         value[0] = pc_format(value[0]);
+        if d.flags & DEPTH != 0 {
+            value[0] = depth_format(value[0]);
+        }
         if d.flags & (TARGET | UNORDERED) != 0 {
             value[0] = target_format(value[0]);
         }
@@ -4346,5 +4391,18 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+
+    #[test]
+    fn depth16_promotion_maps_d16_and_r16_typeless_to_32bit() {
+        let promote = |f: u32| match f {
+            53 => 39,
+            55 => 40,
+            other => other,
+        };
+        assert_eq!(promote(53), 39); // R16_TYPELESS -> R32_TYPELESS
+        assert_eq!(promote(55), 40); // D16_UNORM -> D32_FLOAT
+        assert_eq!(promote(40), 40); // D32_FLOAT unchanged
+        assert_eq!(promote(20), 20); // D32_FLOAT_S8X24_UINT unchanged
     }
 }

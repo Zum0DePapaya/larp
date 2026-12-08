@@ -27,6 +27,25 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+pub(crate) const INTEL: u32 = 0x8086;
+
+static HOST_VENDOR: AtomicU32 = AtomicU32::new(0);
+
+/// PCI vendor ID of the host D3D12 adapter (0 if no device exists yet).
+pub(crate) fn vendor() -> u32 {
+    let v = HOST_VENDOR.load(Ordering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    let _ = host();
+    HOST_VENDOR.load(Ordering::Relaxed)
+}
+
+/// True on native Windows D3D12 with an Intel GPU (e.g. Arc B580).
+pub(crate) fn is_intel_d3d12() -> bool {
+    vendor() == INTEL && !on_wine()
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -3214,6 +3233,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
+                        HOST_VENDOR.store(vendor, Ordering::Relaxed);
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
                         } else {

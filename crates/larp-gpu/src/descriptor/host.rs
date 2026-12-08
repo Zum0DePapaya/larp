@@ -3297,6 +3297,21 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    let view = if own == 39 && crate::resource::depth16_as_32() {
+        let mapped = match view {
+            54 | 56 => Some(41),
+            57 => Some(42),
+            _ => None,
+        };
+        if let (Some(m), Some(fmt)) = (mapped, format.as_deref_mut()) {
+            fmt.0 = m as i32;
+            m
+        } else {
+            mapped.unwrap_or(view)
+        }
+    } else {
+        view
+    };
     if view == 0 {
         return !typeless && stores(own, unordered);
     }
@@ -3430,6 +3445,8 @@ fn twin_uav(
     desc.Format.0 = match (desc.Format.0, d.Format.0) {
         (0 | 53 | 55 | 19..=21 | 44..=46, 53) => 56,
         (0 | 39 | 40 | 19..=21 | 44..=46, 39) => 41,
+        (53..=56, 39) if crate::resource::depth16_as_32() => 41,
+        (57, 39) if crate::resource::depth16_as_32() => 42,
         (other, _) => other,
     };
     Some(desc)
