@@ -7501,7 +7501,12 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let intel_tgsm_fence = super::host_vendor() == super::INTEL
+            && !self.split_lds
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"));
+        if live.is_none() || lds_barrier || intel_tgsm_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -7509,6 +7514,14 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if intel_tgsm_fence && name.starts_with("ds_read") {
+            // On Intel Xe2, a single 32-lane wave executes SLM asynchronously across
+            // SIMD16 phases; emit a TGSM memory fence (mode 8, no threadgroup sync so
+            // divergent control flow cannot deadlock) before LDS reads so prior writes
+            // by another lane in the same wave are visible.
+            let mode = self.s.m.i32(8);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -7573,7 +7586,15 @@ impl<'a> Lower<'a> {
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
-            Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Ds { .. } => {
+                let res = self.ds(inst, b, i);
+                if res.is_ok() && intel_tgsm_fence && !name.starts_with("ds_read") {
+                    let mode = self.s.m.i32(8);
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                }
+                res
+            }
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
@@ -16149,6 +16170,60 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn intel_single_wave_lds_emits_tgsm_barrier() {
+        // Single-wave CS (4x8x1 = 32 lanes, wave32) with ds_write_b32 + ds_read_b32 and no s_barrier:
+        // v_mov_b32 v0, 0; v_mov_b32 v1, 1; ds_write_b32 v0, v1; ds_read_b32 v2, v0; s_endpgm
+        let words: &[u32] = &[
+            vop1(0x001, 0, 128),
+            vop1(0x001, 1, 129),
+            0xD834_0000,
+            0x0000_0100,
+            0xD8D8_0000,
+            0x0200_0000,
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 1 << 15, // 1 LDS block (512 bytes)
+                threads: [4, 8, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lower_for = |vendor: u32| -> Vec<String> {
+            let prev = crate::emit::host_vendor();
+            crate::emit::set_host_vendor(vendor);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            crate::emit::set_host_vendor(prev);
+            dxil_names(&lowered.dxil)
+        };
+        let intel = lower_for(crate::emit::INTEL);
+        assert!(intel.iter().any(|n| n == "dx.op.barrier"), "expected TGSM barrier on Intel: {intel:?}");
+        let nvidia = lower_for(0x10DE);
+        assert!(!nvidia.iter().any(|n| n == "dx.op.barrier"), "unexpected extra barrier on NVIDIA: {nvidia:?}");
     }
 }
 

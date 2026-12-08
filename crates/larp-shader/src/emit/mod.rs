@@ -293,6 +293,23 @@ pub struct HostShader {
     pub slot_views: Vec<(u8, u32)>,
 }
 
+/// PCI vendor ID for Intel GPUs.
+pub const INTEL: u32 = 0x8086;
+
+/// The host GPU's PCI vendor id (`0x8086` Intel, `0x10de` NVIDIA, `0x1002` AMD;
+/// `0` unknown), set by `larp-gpu` when the host device is made.
+static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator the host GPU's PCI vendor id.
+pub fn set_host_vendor(id: u32) {
+    HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's PCI vendor id (`0` if not set).
+pub fn host_vendor() -> u32 {
+    HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
